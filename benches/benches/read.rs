@@ -2,7 +2,8 @@ use std::hint::black_box;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::RwLock;
 
-use benches::stm::{atomically, init_transaction, TVar};
+use benches::stm::{atomically, init_transaction};
+use benches::BenchU32;
 use criterion::{
     criterion_group, criterion_main, AxisScale, BenchmarkId, Criterion, PlotConfiguration,
     Throughput,
@@ -30,7 +31,7 @@ use criterion::{
 /// Execution time of the N-th read of a transaction.
 pub fn criterion_benchmark(c: &mut Criterion) {
     // G1
-    let tvar = TVar::new(42_u32);
+    let tvar = BenchU32::new(42_u32);
     let atom = AtomicU32::new(42);
     let lock = RwLock::new(42_u32);
 
@@ -60,7 +61,7 @@ pub fn criterion_benchmark(c: &mut Criterion) {
     // G2
     let n_reads = [1_000, 10_000, 100_000, 1_000_000];
     let tvars: Vec<_> = (0..*n_reads.last().unwrap())
-        .map(|_| TVar::new(42_u32))
+        .map(|_| BenchU32::new(42_u32))
         .collect();
 
     let mut g2 = c.benchmark_group("read-times-vs-n-reads");

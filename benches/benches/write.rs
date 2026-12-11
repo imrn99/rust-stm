@@ -2,7 +2,8 @@ use std::hint::black_box;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::RwLock;
 
-use benches::stm::{atomically, init_transaction, TVar};
+use benches::stm::{atomically, init_transaction};
+use benches::BenchU32;
 use criterion::{
     criterion_group, criterion_main, AxisScale, BenchmarkId, Criterion, PlotConfiguration,
     Throughput,
@@ -37,15 +38,15 @@ pub fn criterion_benchmark(c: &mut Criterion) {
 
     g1.bench_function("TVar::<u32>::write (alone)", |b| {
         let mut tx = init_transaction();
-        let tvar = TVar::new(old_value);
+        let tvar = BenchU32::new(old_value);
         b.iter(|| black_box(tx.write(&tvar, new_value)))
     });
     g1.bench_function("TVar::<u32>::write (in transaction)", |b| {
-        let tvar = TVar::new(old_value);
+        let tvar = BenchU32::new(old_value);
         b.iter(|| atomically(|t| tvar.write(t, new_value)))
     });
     g1.bench_function("TVar::<u32>::write_atomic", |b| {
-        let tvar = TVar::new(old_value);
+        let tvar = BenchU32::new(old_value);
         b.iter(|| black_box(tvar.write_atomic(new_value)))
     });
     g1.bench_function("AtomicU32::store", |b| {
@@ -65,7 +66,7 @@ pub fn criterion_benchmark(c: &mut Criterion) {
     // G2
     let n_writes = [1_000, 10_000, 100_000, 1_000_000];
     let tvars: Vec<_> = (0..*n_writes.last().unwrap())
-        .map(|_| TVar::new(old_value))
+        .map(|_| BenchU32::new(old_value))
         .collect();
 
     let mut g2 = c.benchmark_group("write-times-vs-n-writes");
