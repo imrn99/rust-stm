@@ -308,6 +308,7 @@ where
 #[cfg(test)]
 mod test_lib {
     use super::*;
+    use std::sync::Arc;
     use std::thread;
     use std::time::Duration;
 
@@ -624,5 +625,350 @@ mod test_lib {
         let var = TI32::new(42);
 
         assert_eq!(42, var.read_atomic());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn all_primitive_types_roundtrip() {
+        macro_rules! check_primitive {
+            ($ty:ident, $init:expr, $next:expr, $exch:expr) => {{
+                let v = $ty::default();
+                let v2 = v.clone();
+                assert!($ty::ref_eq(&v, &v2));
+                assert!(!$ty::ref_eq(&v, &$ty::new($init)));
+                assert!(!format!("{v:?}").is_empty());
+
+                v.write_atomic($init);
+                assert_eq!(v.read_atomic(), $init);
+
+                atomically(|tx| v.write(tx, $next));
+                assert_eq!(v.read_atomic(), $next);
+
+                let prev = atomically(|tx| v.exchange(tx, $exch));
+                assert_eq!(prev, $next);
+                assert_eq!(v.read_atomic(), $exch);
+
+                atomically(|tx| v.modify(tx, |_| $init));
+                assert_eq!(v.read_atomic(), $init);
+            }};
+        }
+
+        check_primitive!(TBool, false, true, false);
+        check_primitive!(TI8, i8::MIN, -1, i8::MAX);
+        check_primitive!(TU8, 0, 128, u8::MAX);
+        check_primitive!(TI16, i16::MIN, -1234, i16::MAX);
+        check_primitive!(TU16, 0, 42_000, u16::MAX);
+        check_primitive!(TI32, i32::MIN, -987_654, i32::MAX);
+        check_primitive!(TU32, 0, 3_000_000_000, u32::MAX);
+        check_primitive!(TI64, i64::MIN, -1, i64::MAX);
+        check_primitive!(TU64, 0, 0xDEAD_BEEF_CAFE_BABE, u64::MAX);
+        check_primitive!(TIsize, isize::MIN, -42, isize::MAX);
+        check_primitive!(TUsize, 0, 123_456, usize::MAX);
+        check_primitive!(TChar, '\0', 'λ', '🦀');
+
+        // Floats: verify exact bit preservation including -0.0 and NaN.
+        let f32_var = TF32::new(-0.0_f32);
+        assert_eq!(f32_var.read_atomic().to_bits(), (-0.0_f32).to_bits());
+        atomically(|tx| f32_var.write(tx, f32::NAN));
+        assert!(f32_var.read_atomic().is_nan());
+        let old_f32 = atomically(|tx| f32_var.exchange(tx, 3.25_f32));
+        assert!(old_f32.is_nan());
+        assert_eq!(f32_var.read_atomic().to_bits(), 3.25_f32.to_bits());
+
+        let f64_var = TF64::new(-0.0_f64);
+        assert_eq!(f64_var.read_atomic().to_bits(), (-0.0_f64).to_bits());
+        atomically(|tx| f64_var.write(tx, f64::NAN));
+        assert!(f64_var.read_atomic().is_nan());
+        let old_f64 = atomically(|tx| f64_var.exchange(tx, std::f64::consts::PI));
+        assert!(old_f64.is_nan());
+        assert_eq!(
+            f64_var.read_atomic().to_bits(),
+            std::f64::consts::PI.to_bits()
+        );
+
+        // Raw pointer (`TPtr<T>`) with provenance preservation.
+        let mut a = 11_u32;
+        let mut b = 22_u32;
+        let pa: *mut u32 = &raw mut a;
+        let pb: *mut u32 = &raw mut b;
+        let ptr_var: TPtr<u32> = TPtr::default();
+        assert!(ptr_var.read_atomic().is_null());
+        assert!(!format!("{ptr_var:?}").is_empty());
+        let ptr_var_clone = ptr_var.clone();
+        assert!(TPtr::ref_eq(&ptr_var, &ptr_var_clone));
+
+        atomically(|tx| ptr_var.write(tx, pa));
+        let old_ptr = atomically(|tx| ptr_var.exchange(tx, pb));
+        assert_eq!(old_ptr, pa);
+        let current_ptr = atomically(|tx| ptr_var.read(tx));
+        assert_eq!(current_ptr, pb);
+        // SAFETY: `b` is still alive and uniquely borrowed here.
+        assert_eq!(unsafe { *current_ptr }, 22);
+    }
+
+    #[test]
+    fn heterogeneous_transaction() {
+        let flag = TBool::new(false);
+        let count = TU64::new(10);
+        let delta = TI8::new(-3);
+        let ratio = TF64::new(1.5);
+        let tag = TChar::new('a');
+
+        let sum = atomically(|tx| {
+            let c = count.read(tx)?;
+            let d = delta.read(tx)?;
+            let next = c.checked_add_signed(i64::from(d)).unwrap();
+            count.write(tx, next)?;
+            flag.write(tx, true)?;
+            ratio.modify(tx, |r| r * 2.0)?;
+            tag.write(tx, 'z')?;
+            Ok(next)
+        });
+
+        assert_eq!(sum, 7);
+        assert!(flag.read_atomic());
+        assert_eq!(count.read_atomic(), 7);
+        assert_eq!(ratio.read_atomic().to_bits(), 3.0_f64.to_bits());
+        assert_eq!(tag.read_atomic(), 'z');
+    }
+
+    #[test]
+    fn write_before_retry_does_not_deadlock() {
+        let var = TI32::new(0);
+        let var_worker = var.clone();
+
+        let result = test::async_test(
+            1000,
+            move || {
+                atomically(|tx| {
+                    let x = var_worker.read(tx)?;
+                    // Acquire the write lock BEFORE calling `retry()`.
+                    // Write locks must be released before waiting so writers can proceed.
+                    var_worker.write(tx, x + 1)?;
+                    if x == 0 {
+                        retry()
+                    } else {
+                        Ok(x + 1)
+                    }
+                })
+            },
+            || {
+                thread::sleep(Duration::from_millis(50));
+                atomically(|tx| var.write(tx, 10));
+            },
+        );
+
+        assert_eq!(result, Some(11));
+        assert_eq!(var.read_atomic(), 11);
+    }
+
+    #[test]
+    fn or_preserves_outer_write_lock() {
+        let outer = TI32::new(1);
+        let inner = TI32::new(2);
+        let mut tx1 = Transaction::default();
+        let mut tx2 = Transaction::default();
+
+        // Acquire write lock on `outer` before entering `or`.
+        tx1.write(&outer, 10).unwrap();
+
+        let res = tx1.or(
+            |tx| {
+                // Modify `outer` and acquire `inner`, then retry.
+                tx.write(&outer, 99)?;
+                tx.write(&inner, 20)?;
+                retry()
+            },
+            |tx| {
+                // `outer` must still be locked by `tx1` (with restored value 10),
+                // while `inner` must have been unlocked so `tx2` can write it.
+                assert_eq!(tx.read(&outer), Ok(10));
+                Ok(10)
+            },
+        );
+        assert_eq!(res, Ok(10));
+
+        // Another transaction must still see `outer` locked by `tx1`,
+        // while `inner` must be free to write.
+        assert_eq!(tx2.write(&outer, 777), Err(StmError::Failure));
+        assert_eq!(tx2.write(&inner, 200), Ok(()));
+        assert!(tx2.commit());
+        assert!(tx1.commit());
+
+        assert_eq!(outer.read_atomic(), 10);
+        assert_eq!(inner.read_atomic(), 200);
+    }
+
+    #[test]
+    fn retry_resets_transaction_clock() {
+        let high = TI32::new(0);
+        let x = TI32::new(0);
+        let y = TI32::new(0);
+
+        // Bump `high` to a high timestamp (5), while `x` and `y` stay at timestamp 0.
+        for i in 1..=5 {
+            high.write_atomic(i);
+        }
+
+        let attempt = std::sync::atomic::AtomicUsize::new(0);
+        let x_for_updater = x.clone();
+        let y_for_updater = y.clone();
+
+        let observed = atomically(|tx| {
+            let n = attempt.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if n == 0 {
+                // Advance tx.clock to 5, then fail to trigger `clear()`.
+                let _ = high.read(tx)?;
+                return Err(StmError::Failure);
+            }
+
+            // On attempt 1, tx.clock must have been reset to 0.
+            // Reading x (ts=0) then updating x & y to ts=1 and reading y (ts=1)
+            // MUST trigger `extend(1)` and abort rather than returning (0, 1)!
+            let xv = x.read(tx)?;
+            if n == 1 {
+                x_for_updater.write_atomic(1);
+                y_for_updater.write_atomic(1);
+            }
+            let yv = y.read(tx)?;
+            Ok((xv, yv))
+        });
+
+        assert_eq!(observed, (1, 1));
+    }
+
+    #[test]
+    fn read_then_write_detects_concurrent_update() {
+        let high = TI32::new(0);
+        let target = TI32::new(0);
+
+        // Bump `high` to timestamp 5.
+        for i in 1..=5 {
+            high.write_atomic(i);
+        }
+
+        let mut tx = Transaction::default();
+        assert_eq!(tx.read(&high), Ok(5));
+        assert_eq!(tx.read(&target), Ok(0));
+
+        // Concurrently bump `target` to timestamp 1 (still < tx.clock == 5).
+        target.write_atomic(10);
+
+        // Writing `target` must detect that its timestamp changed since `read`
+        // and release the lock cleanly.
+        assert_eq!(tx.write(&target, 20), Err(StmError::Failure));
+        assert_eq!(target.read_atomic(), 10);
+
+        // Verify `target` was unlocked cleanly.
+        let mut tx2 = Transaction::default();
+        assert_eq!(tx2.read(&target), Ok(10));
+    }
+
+    #[test]
+    fn concurrent_bank_transfers_stress() {
+        const NUM_ACCOUNTS: usize = 16;
+        const INITIAL_BALANCE: i64 = 1_000;
+        const NUM_THREADS: usize = 8;
+        const OPS_PER_THREAD: usize = 2_000;
+
+        let accounts: Arc<Vec<TI64>> = Arc::new(
+            (0..NUM_ACCOUNTS)
+                .map(|_| TI64::new(INITIAL_BALANCE))
+                .collect(),
+        );
+
+        let mut handles = Vec::with_capacity(NUM_THREADS);
+        for tid in 0..NUM_THREADS {
+            let accounts = Arc::clone(&accounts);
+            handles.push(thread::spawn(move || {
+                let mut state = (tid as u64)
+                    .wrapping_add(1)
+                    .wrapping_mul(0x9E37_79B9_7F4A_7C15);
+                for _ in 0..OPS_PER_THREAD {
+                    // Simple xorshift64* PRNG for deterministic contention.
+                    state ^= state >> 12;
+                    state ^= state << 25;
+                    state ^= state >> 27;
+                    let r = state.wrapping_mul(0x2545_F491_4F6C_DD1D);
+                    let from = usize::try_from(r % (NUM_ACCOUNTS as u64)).unwrap();
+                    let to = usize::try_from((r >> 16) % (NUM_ACCOUNTS as u64)).unwrap();
+                    if from == to {
+                        continue;
+                    }
+                    let amount = i64::try_from((r >> 32) % 10).unwrap() + 1;
+
+                    atomically(|tx| {
+                        let from_bal = accounts[from].read(tx)?;
+                        let to_bal = accounts[to].read(tx)?;
+                        accounts[from].write(tx, from_bal - amount)?;
+                        accounts[to].write(tx, to_bal + amount)?;
+                        Ok(())
+                    });
+                }
+            }));
+        }
+
+        for h in handles {
+            h.join().unwrap();
+        }
+
+        let total: i64 = atomically(|tx| {
+            let mut sum = 0_i64;
+            for acc in accounts.iter() {
+                sum += acc.read(tx)?;
+            }
+            Ok(sum)
+        });
+        assert_eq!(
+            total,
+            i64::try_from(NUM_ACCOUNTS).unwrap() * INITIAL_BALANCE
+        );
+    }
+
+    #[cfg(feature = "profiling")]
+    #[test]
+    fn profiling_tallies() {
+        let var = TU32::new(1);
+        let (val, tallies) = profile_atomically(|tx| {
+            let a = var.read(tx)?;
+            let b = var.read(tx)?;
+            var.write(tx, a + b)?;
+            var.read(tx)
+        });
+
+        assert_eq!(val, 2);
+        assert_eq!(
+            tallies
+                .n_attempts
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+        assert_eq!(tallies.n_read.load(std::sync::atomic::Ordering::Relaxed), 3);
+        assert_eq!(
+            tallies
+                .n_redundant_read
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+        assert_eq!(
+            tallies
+                .n_read_after_write
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+        assert_eq!(
+            tallies.n_write.load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
+
+        let (res, err_tallies): (Result<u32, &str>, _) =
+            profile_atomically_with_err(|_| abort("cancelled"));
+        assert_eq!(res, Err("cancelled"));
+        assert_eq!(
+            err_tallies
+                .n_attempts
+                .load(std::sync::atomic::Ordering::Relaxed),
+            1
+        );
     }
 }

@@ -107,4 +107,26 @@ mod test {
         assert!(done_rx.recv_timeout(Duration::from_millis(500)).is_ok());
         handle.join().unwrap();
     }
+
+    #[test]
+    fn wait_threaded_wakeup_repeated() {
+        for _ in 0..50 {
+            let (ctrl_tx, ctrl_rx) = mpsc::channel();
+            let (done_tx, done_rx) = mpsc::channel();
+
+            let handle = thread::spawn(move || {
+                let ctrl = Arc::new(ControlBlock::new());
+                ctrl_tx.send(ctrl.clone()).unwrap();
+                ctrl.wait();
+                let _ = done_tx.send(());
+            });
+
+            let ctrl = ctrl_rx.recv().unwrap();
+            thread::sleep(Duration::from_millis(2));
+            ctrl.set_changed();
+
+            assert!(done_rx.recv_timeout(Duration::from_millis(500)).is_ok());
+            handle.join().unwrap();
+        }
+    }
 }
