@@ -555,7 +555,7 @@ mod test_lib {
         let mut tx = Transaction::default();
 
         assert_eq!(tx.read(&var), Ok(0));
-        var.write_atomic(1);
+        atomically(|other| var.write(other, 1));
 
         assert_eq!(tx.read(&var), Err(StmError::Failure));
     }
@@ -588,7 +588,7 @@ mod test_lib {
         let mut tx = Transaction::default();
 
         assert_eq!(tx.read(&var), Ok(0));
-        var.write_atomic(1);
+        atomically(|other| var.write(other, 1));
 
         assert!(!tx.commit());
         assert_eq!(var.read_atomic(), 1);
@@ -807,7 +807,7 @@ mod test_lib {
 
         // Bump `high` to a high timestamp (5), while `x` and `y` stay at timestamp 0.
         for i in 1..=5 {
-            high.write_atomic(i);
+            atomically(|t| high.write(t, i));
         }
 
         let attempt = std::sync::atomic::AtomicUsize::new(0);
@@ -823,12 +823,14 @@ mod test_lib {
             }
 
             // On attempt 1, tx.clock must have been reset to 0.
-            // Reading x (ts=0) then updating x & y to ts=1 and reading y (ts=1)
+            // Reading x (ts=0) then committing x & y to ts=1 and reading y (ts=1)
             // MUST trigger `extend(1)` and abort rather than returning (0, 1)!
             let xv = x.read(tx)?;
             if n == 1 {
-                x_for_updater.write_atomic(1);
-                y_for_updater.write_atomic(1);
+                let mut other = Transaction::default();
+                other.write(&x_for_updater, 1).unwrap();
+                other.write(&y_for_updater, 1).unwrap();
+                assert!(other.commit());
             }
             let yv = y.read(tx)?;
             Ok((xv, yv))
@@ -844,15 +846,15 @@ mod test_lib {
 
         // Bump `high` to timestamp 5.
         for i in 1..=5 {
-            high.write_atomic(i);
+            atomically(|t| high.write(t, i));
         }
 
         let mut tx = Transaction::default();
         assert_eq!(tx.read(&high), Ok(5));
         assert_eq!(tx.read(&target), Ok(0));
 
-        // Concurrently bump `target` to timestamp 1 (still < tx.clock == 5).
-        target.write_atomic(10);
+        // Concurrently commit `target` to timestamp 1 (still < tx.clock == 5).
+        atomically(|other| target.write(other, 10));
 
         // Writing `target` must detect that its timestamp changed since `read`
         // and release the lock cleanly.
@@ -862,6 +864,14 @@ mod test_lib {
         // Verify `target` was unlocked cleanly.
         let mut tx2 = Transaction::default();
         assert_eq!(tx2.read(&target), Ok(10));
+    }
+
+    #[test]
+    fn write_atomic_updates_value_directly() {
+        let var = TI32::new(0);
+        var.write_atomic(123);
+        assert_eq!(var.read_atomic(), 123);
+        assert_eq!(atomically(|tx| var.read(tx)), 123);
     }
 
     #[test]

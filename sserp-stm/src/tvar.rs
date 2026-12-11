@@ -15,9 +15,6 @@ use super::transaction::control_block::ControlBlock;
 use super::Transaction;
 
 const LOCK_BIT: u64 = 1;
-/// Reserved locked metadata for `write_atomic` (owner id `0` with lock bit set;
-/// real transaction ids start at `1`).
-const LOCKED_ATOMIC_WRITE: u64 = LOCK_BIT;
 /// Maximum representable 63-bit timestamp.
 pub(crate) const MAX_TIMESTAMP: u64 = u64::MAX >> 1;
 
@@ -116,33 +113,14 @@ impl VarControlBlock {
         self.value.load(Ordering::Acquire)
     }
 
-    /// Atomically updates the variable outside of a transaction and bumps its
-    /// timestamp.
+    /// Wait-free atomic write directly to the underlying value without updating
+    /// SSER+ version metadata or waking retry waiters.
+    ///
+    /// Intended for fast initialization or quiescent updates outside active
+    /// transactions.
+    #[inline]
     pub fn write_atomic(&self, raw_value: u64) {
-        let prev_ts = loop {
-            let m = self.meta.load(Ordering::Acquire);
-            if is_locked(m) {
-                std::hint::spin_loop();
-                continue;
-            }
-            if self
-                .meta
-                .compare_exchange_weak(m, LOCKED_ATOMIC_WRITE, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                break timestamp_of(m);
-            }
-        };
-
-        let next_ts = prev_ts.checked_add(1).expect("SSER+ timestamp overflow");
-        assert!(next_ts <= MAX_TIMESTAMP, "SSER+ timestamp overflow");
-
-        std::sync::atomic::fence(Ordering::Release);
-        self.value.store(raw_value, Ordering::Relaxed);
-        self.meta.store(make_unlocked(next_ts), Ordering::Release);
-
-        #[cfg(feature = "wait-on-retry")]
-        self.wake_all();
+        self.value.store(raw_value, Ordering::Release);
     }
 
     /// Attempts to acquire the write lock for `tx_id`, returning the previous
@@ -341,7 +319,11 @@ macro_rules! define_primitive_tvar {
                 <Self as sealed::Sealed>::decode(self.control_block.read_atomic())
             }
 
-            /// Writes a new value atomically without starting a transaction.
+            /// Writes a new value directly to the underlying atomic storage without
+            /// starting a transaction, updating SSER+ timestamps, or waking retry waiters.
+            ///
+            /// Intended for fast initialization or quiescent updates when no transactions
+            /// are concurrently accessing this variable.
             #[inline]
             pub fn write_atomic(&self, value: $ty) {
                 self.control_block
@@ -596,7 +578,11 @@ impl<T> TPtr<T> {
         <Self as sealed::Sealed>::decode(self.control_block.read_atomic())
     }
 
-    /// Writes a new pointer atomically without starting a transaction.
+    /// Writes a new pointer directly to the underlying atomic storage without
+    /// starting a transaction, updating SSER+ timestamps, or waking retry waiters.
+    ///
+    /// Intended for fast initialization or quiescent updates when no transactions
+    /// are concurrently accessing this variable.
     #[inline]
     pub fn write_atomic(&self, value: *mut T) {
         self.control_block
