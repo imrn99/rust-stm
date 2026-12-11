@@ -1,10 +1,24 @@
 # sserp-stm
 
-`sserp-stm` is a Rust implementation of
+`sserp-stm` is a lockless Rust implementation of
 [software transactional memory](https://en.wikipedia.org/wiki/Software_transactional_memory)
 using the SSER+ algorithm from
 [Boosting Transactional Memory with Stricter Serializability](https://doi.org/10.1007/978-3-319-92408-3_11)
 by Sutra, Marlier, Schiavoni, and Trahay.
+
+## Primitive Transactional Variables
+
+Analogous to `std::sync::atomic`, `sserp-stm` provides lockless primitive transactional types
+instead of a boxed generic `TVar<T>`:
+
+- `TBool`
+- `TI8`, `TU8`, `TI16`, `TU16`, `TI32`, `TU32`, `TI64`, `TU64`, `TIsize`, `TUsize`
+- `TF32`, `TF64`, `TChar`
+- `TPtr<T>`
+
+Each variable stores its 64-bit raw payload and `(timestamp | owner, lock_bit)` metadata in
+standard atomic words, enabling invisible wait-free reads and lock-free commits with zero
+mutexes or read-write locks.
 
 ## STM
 
@@ -23,12 +37,12 @@ or race conditions.
 
 Unlike locks, software transactional memory is composable. It is typically
 implemented by writing all read and write operations in a log. When the action
-has finished and all the used `TVar`s are consistent, the writes are committed
-as a single atomic operation. Otherwise the computation repeats. This may lead
-to starvation, but avoids common sources of bugs.
+has finished and all accessed transactional variables are consistent, the writes
+are committed as a single atomic operation. Otherwise the computation repeats.
+This may lead to starvation, but avoids common sources of bugs.
 
-Panicking within STM does not poison the `TVar`s. STM ensures consistency by
-never committing on panic.
+Panicking within STM does not poison the transactional variables. STM ensures
+consistency by never committing on panic.
 
 ## Features
 
@@ -41,8 +55,8 @@ This crate exposes features that can tweak implementation behavior:
 
 Only `wait-on-retry` is enabled by default.
 
-Two additional features are provided for instrumentation: 
-  
+Two additional features are provided for instrumentation:
+
 - `profiling` - add event counters to transactions and expose
   `profile_atomically` / `profile_atomically_with_err`.
 - `bench` - expose manual transaction initialization and commit helpers used by
@@ -76,9 +90,9 @@ For running an atomic operation inside of another, pass a mutable reference to a
 yourself, because it breaks consistency.
 
 ```rust
-use sserp_stm::{atomically, TVar};
+use sserp_stm::{atomically, TI32};
 
-let var = TVar::new(0);
+let var = TI32::new(0);
 
 let x = atomically(|tx| {
     var.write(tx, 42)?;
@@ -99,23 +113,22 @@ dealing with software transactional memory:
   have to.
 - Do not handle the error types yourself, unless you absolutely know what you
   are doing. Use `Transaction::or` to combine alternative paths. Always use `?`
-  and never ignore a `StmResult`.
+  and never ignore a `StmClosureResult`.
 - Do not run `atomically` inside of another. `atomically` is designed to have
   side effects and will therefore break STM's assumptions. Nested calls are
   detected at runtime and handled with panic. When you use STM in the inner of a
   function, express it in the public interface by taking `&mut Transaction` as a
-  parameter and returning `StmResult<T>`. Callers can safely compose it into
+  parameter and returning `StmClosureResult<T>`. Callers can safely compose it into
   larger blocks.
 - Do not mix locks and transactions. Your code will easily deadlock or slow
   unpredictably.
-- Do not use inner mutability to change the content of a `TVar`.
 
 ## Speed
 
 Generally keep your atomic blocks as small as possible, because the more time
 you spend, the more likely it is to collide with other threads. Every used
-`TVar` increases the chance of collisions. Therefore you should keep the amount
-of accessed variables as low as needed.
+transactional variable increases the chance of collisions. Therefore you should
+keep the amount of accessed variables as low as needed.
 
 ## License
 

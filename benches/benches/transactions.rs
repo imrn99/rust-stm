@@ -1,4 +1,5 @@
-use benches::stm::{commit_transaction, init_transaction, TVar};
+use benches::stm::{commit_transaction, init_transaction};
+use benches::BenchU32;
 use criterion::{
     criterion_group, criterion_main, AxisScale, BenchmarkId, Criterion, PlotConfiguration,
     Throughput,
@@ -10,7 +11,7 @@ pub fn criterion_benchmark(c: &mut Criterion) {
 
     let n_accs = [1_000, 10_000, 100_000, 1_000_000];
     let tvars: Vec<_> = (0..*n_accs.last().unwrap())
-        .map(|_| TVar::new(42_u32))
+        .map(|_| BenchU32::new(42_u32))
         .collect();
 
     let mut g1 = c.benchmark_group("n-reads-commit-times");

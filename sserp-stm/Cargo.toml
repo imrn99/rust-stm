@@ -19,7 +19,6 @@ bench = []
 profiling = []
 
 [dependencies]
-parking_lot = { workspace = true }
 thiserror = { workspace = true }
 
 [build-dependencies]
