@@ -1,14 +1,13 @@
 #[cfg(feature = "wait-on-retry")]
 pub mod control_block;
 
-use std::any::Any;
 use std::cell::Cell;
 use std::collections::{btree_map::Entry, BTreeMap};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 
 use crate::result::{StmClosureResult, StmError};
-use crate::tvar::{ArcAny, TVar, VarControlBlock};
+use crate::tvar::{is_locked, timestamp_of, TransactionalVar, VarControlBlock, MAX_TIMESTAMP};
 use crate::{TransactionClosureResult, TransactionError, TransactionResult};
 
 #[cfg(feature = "wait-on-retry")]
@@ -90,15 +89,16 @@ impl std::iter::Sum for TransactionTallies {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 struct ReadEntry {
     timestamp: u64,
     obsolete: bool,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Copy)]
 struct WriteEntry {
-    value: ArcAny,
+    value: u64,
+    prev_timestamp: u64,
 }
 
 type ReadSet = BTreeMap<Arc<VarControlBlock>, ReadEntry>;
@@ -115,8 +115,13 @@ pub struct Transaction {
 
 impl Default for Transaction {
     fn default() -> Self {
+        let id = NEXT_TRANSACTION_ID.fetch_add(1, Ordering::Relaxed);
+        assert!(
+            id != 0 && id <= MAX_TIMESTAMP,
+            "SSER+ transaction id overflow"
+        );
         Self {
-            id: NEXT_TRANSACTION_ID.fetch_add(1, Ordering::Relaxed),
+            id,
             clock: 0,
             reads: ReadSet::default(),
             writes: WriteSet::default(),
@@ -164,6 +169,10 @@ impl Transaction {
                         return None;
                     }
 
+                    // Release write locks before potentially sleeping in `wait_for_change`
+                    // so concurrent writers are never deadlocked by a parked transaction.
+                    transaction.release_writes();
+
                     #[cfg(feature = "wait-on-retry")]
                     if let StmError::Retry = e {
                         transaction.wait_for_change();
@@ -194,12 +203,15 @@ impl Transaction {
                         transaction.clear();
                         return Err(err);
                     }
-                    TransactionError::Stm(err) =>
-                    {
+                    TransactionError::Stm(err) => {
+                        transaction.release_writes();
+
                         #[cfg(feature = "wait-on-retry")]
                         if let StmError::Retry = err {
                             transaction.wait_for_change();
                         }
+                        #[cfg(not(feature = "wait-on-retry"))]
+                        let _ = err;
                     }
                 },
             }
@@ -233,6 +245,8 @@ impl Transaction {
                             transaction.clear();
                             return TransactionResult::Abandoned;
                         }
+
+                        transaction.release_writes();
 
                         #[cfg(feature = "wait-on-retry")]
                         if let StmError::Retry = err {
@@ -284,6 +298,8 @@ impl Transaction {
                         return (None, transaction.finish_tallies());
                     }
 
+                    transaction.release_writes();
+
                     #[cfg(feature = "wait-on-retry")]
                     if let StmError::Retry = e {
                         transaction.wait_for_change();
@@ -321,6 +337,8 @@ impl Transaction {
                     }
                     TransactionError::Stm(err) => {
                         transaction.tally_error(err);
+                        transaction.release_writes();
+
                         #[cfg(feature = "wait-on-retry")]
                         if let StmError::Retry = err {
                             transaction.wait_for_change();
@@ -374,6 +392,8 @@ impl Transaction {
                             return (TransactionResult::Abandoned, transaction.finish_tallies());
                         }
 
+                        transaction.release_writes();
+
                         #[cfg(feature = "wait-on-retry")]
                         if let StmError::Retry = err {
                             transaction.wait_for_change();
@@ -388,25 +408,24 @@ impl Transaction {
 }
 
 impl Transaction {
-    pub fn read<T: Send + Sync + Any + Clone>(&mut self, var: &TVar<T>) -> StmClosureResult<T> {
+    pub fn read<V: TransactionalVar>(&mut self, var: &V) -> StmClosureResult<V::Value> {
         #[cfg(feature = "profiling")]
         self.tallies.n_read.fetch_add(1, Ordering::Relaxed);
 
-        let ctrl = var.control_block().clone();
-        if let Some(write) = self.writes.get(&ctrl) {
+        let ctrl = var.control_block();
+        if let Some(write) = self.writes.get(ctrl) {
             #[cfg(feature = "profiling")]
             self.tallies
                 .n_read_after_write
                 .fetch_add(1, Ordering::Relaxed);
-            return Ok(Self::downcast(&write.value));
+            return Ok(V::decode(write.value));
         }
 
-        let (value, timestamp) = ctrl.load_version();
-        if ctrl.is_acquired_by_other(self.id) {
+        let Some((raw_value, timestamp)) = ctrl.load_consistent() else {
             return Err(StmError::Failure);
-        }
+        };
 
-        if let Some(read) = self.reads.get(&ctrl) {
+        if let Some(read) = self.reads.get(ctrl) {
             #[cfg(feature = "profiling")]
             self.tallies
                 .n_redundant_read
@@ -420,52 +439,73 @@ impl Transaction {
             return Err(StmError::Failure);
         }
 
-        self.reads.insert(
-            ctrl,
-            ReadEntry {
-                timestamp,
-                obsolete: false,
-            },
-        );
-        Ok(Self::downcast(&value))
+        if let Some(read) = self.reads.get_mut(ctrl) {
+            read.timestamp = timestamp;
+            read.obsolete = false;
+        } else {
+            self.reads.insert(
+                Arc::clone(ctrl),
+                ReadEntry {
+                    timestamp,
+                    obsolete: false,
+                },
+            );
+        }
+
+        Ok(V::decode(raw_value))
     }
 
-    pub fn write<T: Any + Send + Sync + Clone>(
-        &mut self,
-        var: &TVar<T>,
-        value: T,
-    ) -> StmClosureResult<()> {
+    pub fn write<V: TransactionalVar>(&mut self, var: &V, value: V::Value) -> StmClosureResult<()> {
         #[cfg(feature = "profiling")]
         self.tallies.n_write.fetch_add(1, Ordering::Relaxed);
 
-        let ctrl = var.control_block().clone();
-        self.acquire_and_extend(&ctrl)?;
+        let raw_value = V::encode(value);
+        let ctrl = var.control_block();
+
+        if let Some(write) = self.writes.get_mut(ctrl) {
+            write.value = raw_value;
+            return Ok(());
+        }
+
+        let Some(prev_timestamp) = ctrl.try_acquire(self.id) else {
+            return Err(StmError::Failure);
+        };
+
+        if let Some(read) = self.reads.get(ctrl) {
+            if !read.obsolete && read.timestamp != prev_timestamp {
+                ctrl.unlock_restore(self.id, prev_timestamp);
+                return Err(StmError::Failure);
+            }
+        }
+
+        if prev_timestamp > self.clock && !self.extend(prev_timestamp) {
+            ctrl.unlock_restore(self.id, prev_timestamp);
+            return Err(StmError::Failure);
+        }
+
         self.writes.insert(
-            ctrl,
+            Arc::clone(ctrl),
             WriteEntry {
-                value: Arc::new(value),
+                value: raw_value,
+                prev_timestamp,
             },
         );
         Ok(())
     }
 
-    pub fn modify<T: Any + Send + Sync + Clone, F>(
-        &mut self,
-        var: &TVar<T>,
-        f: F,
-    ) -> StmClosureResult<()>
+    pub fn modify<V: TransactionalVar, F>(&mut self, var: &V, f: F) -> StmClosureResult<()>
     where
-        F: FnOnce(T) -> T,
+        F: FnOnce(V::Value) -> V::Value,
     {
         let value = self.read(var)?;
         self.write(var, f(value))
     }
 
-    pub fn exchange<T: Any + Send + Sync + Clone>(
+    pub fn exchange<V: TransactionalVar>(
         &mut self,
-        var: &TVar<T>,
-        value: T,
-    ) -> StmClosureResult<T> {
+        var: &V,
+        value: V::Value,
+    ) -> StmClosureResult<V::Value> {
         let old = self.read(var)?;
         self.write(var, value)?;
         Ok(old)
@@ -483,7 +523,14 @@ impl Transaction {
             Err(StmError::Retry) => {
                 let first_reads = std::mem::replace(&mut self.reads, reads_before);
                 let first_writes = std::mem::replace(&mut self.writes, writes_before);
-                self.release_write_set(first_writes);
+
+                // Only release locks acquired inside `first`; preserve locks already held
+                // in `writes_before`.
+                for (ctrl, write) in first_writes {
+                    if !self.writes.contains_key(&ctrl) {
+                        ctrl.unlock_restore(self.id, write.prev_timestamp);
+                    }
+                }
 
                 let second_result = second(self);
                 if !matches!(second_result, Err(StmError::Failure)) {
@@ -497,36 +544,21 @@ impl Transaction {
 }
 
 impl Transaction {
-    fn downcast<T: Any + Clone>(var: &ArcAny) -> T {
-        match var.downcast_ref::<T>() {
-            Some(s) => s.clone(),
-            None => unreachable!("TVar has wrong type"),
-        }
-    }
-
-    fn acquire_and_extend(&mut self, ctrl: &Arc<VarControlBlock>) -> StmClosureResult<()> {
-        if !ctrl.try_acquire_for(self.id) {
-            return Err(StmError::Failure);
-        }
-
-        let (_, timestamp) = ctrl.load_version();
-        if timestamp > self.clock && !self.extend(timestamp) {
-            ctrl.release_from(self.id);
-            return Err(StmError::Failure);
-        }
-
-        Ok(())
-    }
-
     fn extend(&mut self, timestamp: u64) -> bool {
         for (ctrl, read) in &self.reads {
             if read.obsolete {
                 continue;
             }
 
-            let (_, current_timestamp) = ctrl.load_version();
-            if ctrl.is_acquired_by_other(self.id) || current_timestamp != read.timestamp {
-                return false;
+            if let Some(write) = self.writes.get(ctrl) {
+                if write.prev_timestamp != read.timestamp {
+                    return false;
+                }
+            } else {
+                let meta = ctrl.load_meta_acquire();
+                if is_locked(meta) || timestamp_of(meta) != read.timestamp {
+                    return false;
+                }
             }
         }
 
@@ -549,17 +581,13 @@ impl Transaction {
     fn clear(&mut self) {
         self.release_writes();
         self.reads.clear();
-        self.writes.clear();
+        self.clock = 0;
     }
 
     fn release_writes(&mut self) {
         let writes = std::mem::take(&mut self.writes);
-        self.release_write_set(writes);
-    }
-
-    fn release_write_set(&self, writes: WriteSet) {
-        for (ctrl, _) in writes {
-            ctrl.release_from(self.id);
+        for (ctrl, write) in writes {
+            ctrl.unlock_restore(self.id, write.prev_timestamp);
         }
     }
 
@@ -571,9 +599,9 @@ impl Transaction {
 
         for (var, read) in &self.reads {
             var.wait(&ctrl);
-            let (_, timestamp) = var.load_version();
-            observed.push(var.clone());
-            if timestamp != read.timestamp {
+            let meta = var.load_meta_seqcst();
+            observed.push(Arc::clone(var));
+            if is_locked(meta) || timestamp_of(meta) != read.timestamp {
                 blocking = false;
             }
         }
@@ -594,22 +622,32 @@ impl Transaction {
         }
 
         if !self.writes.is_empty() {
-            self.clock = self.clock.saturating_add(1);
-            let commit_timestamp = self.clock;
+            let commit_timestamp = self.clock.checked_add(1).expect("SSER+ timestamp overflow");
+            assert!(
+                commit_timestamp <= MAX_TIMESTAMP,
+                "SSER+ timestamp overflow"
+            );
+            self.clock = commit_timestamp;
 
-            for (ctrl, write) in &self.writes {
-                let mut state = ctrl.state.write();
-                state.value = write.value.clone();
-                state.timestamp = commit_timestamp;
+            let writes = std::mem::take(&mut self.writes);
+
+            // Release fence orders prior lock acquisitions before the relaxed value stores
+            // so concurrent seqlock readers cannot observe a new value with an old meta.
+            std::sync::atomic::fence(Ordering::Release);
+
+            for (ctrl, write) in &writes {
+                ctrl.commit_store(write.value, commit_timestamp);
             }
 
             #[cfg(feature = "wait-on-retry")]
-            for ctrl in self.writes.keys() {
-                ctrl.wake_all();
+            {
+                std::sync::atomic::fence(Ordering::SeqCst);
+                for ctrl in writes.keys() {
+                    ctrl.wake_all_after_fence();
+                }
             }
         }
 
-        self.release_writes();
         self.reads.clear();
         true
     }

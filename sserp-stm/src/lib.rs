@@ -1,10 +1,25 @@
 //! # sserp-stm
 //!
-//! `sserp-stm` is a Rust implementation of
+//! `sserp-stm` is a lockless Rust implementation of
 //! [software transactional memory](https://en.wikipedia.org/wiki/Software_transactional_memory)
 //! using the SSER+ algorithm from
 //! [Boosting Transactional Memory with Stricter Serializability](https://doi.org/10.1007/978-3-319-92408-3_11)
 //! by Sutra, Marlier, Schiavoni, and Trahay.
+//!
+//! ## Primitive Transactional Variables
+//!
+//! Analogous to [`std::sync::atomic`], `sserp-stm` provides dedicated lockless transactional
+//! types for Rust primitives rather than a boxed generic `TVar<T>`:
+//!
+//! - [`TBool`]
+//! - [`TI8`], [`TU8`], [`TI16`], [`TU16`], [`TI32`], [`TU32`], [`TI64`], [`TU64`],
+//!   [`TIsize`], [`TUsize`]
+//! - [`TF32`], [`TF64`], [`TChar`]
+//! - [`TPtr<T>`]
+//!
+//! All primitive payloads are stored inline as raw 64-bit atomic values alongside a 64-bit
+//! atomic `(timestamp | owner, lock_bit)` metadata word—requiring no locks, no `Arc<dyn Any>`,
+//! and no heap allocations per read or write.
 //!
 //! ## STM
 //!
@@ -23,12 +38,12 @@
 //!
 //! Unlike locks, software transactional memory is composable. It is typically
 //! implemented by writing all read and write operations in a log. When the action
-//! has finished and all the used `TVar`s are consistent, the writes are committed
-//! as a single atomic operation. Otherwise the computation repeats. This may lead
-//! to starvation, but avoids common sources of bugs.
+//! has finished and all accessed transactional variables are consistent, the writes
+//! are committed as a single atomic operation. Otherwise the computation repeats.
+//! This may lead to starvation, but avoids common sources of bugs.
 //!
-//! Panicking within STM does not poison the `TVar`s. STM ensures consistency by
-//! never committing on panic.
+//! Panicking within STM does not poison the transactional variables. STM ensures
+//! consistency by never committing on panic.
 //!
 //! ## Features
 //!
@@ -42,7 +57,7 @@
 //! Only `wait-on-retry` is enabled by default.
 //!
 //! Two additional features are provided for instrumentation:
-//!   
+//!
 //! - `profiling` - add event counters to transactions and expose
 //!   `profile_atomically` / `profile_atomically_with_err`.
 //! - `bench` - expose manual transaction initialization and commit helpers used by
@@ -76,9 +91,9 @@
 //! yourself, because it breaks consistency.
 //!
 //! ```rust
-//! use sserp_stm::{atomically, TVar};
+//! use sserp_stm::{atomically, TI32};
 //!
-//! let var = TVar::new(0);
+//! let var = TI32::new(0);
 //!
 //! let x = atomically(|tx| {
 //!     var.write(tx, 42)?;
@@ -99,23 +114,22 @@
 //!   have to.
 //! - Do not handle the error types yourself, unless you absolutely know what you
 //!   are doing. Use `Transaction::or` to combine alternative paths. Always use `?`
-//!   and never ignore a `StmResult`.
+//!   and never ignore a `StmClosureResult`.
 //! - Do not run `atomically` inside of another. `atomically` is designed to have
 //!   side effects and will therefore break STM's assumptions. Nested calls are
 //!   detected at runtime and handled with panic. When you use STM in the inner of a
 //!   function, express it in the public interface by taking `&mut Transaction` as a
-//!   parameter and returning `StmResult<T>`. Callers can safely compose it into
+//!   parameter and returning `StmClosureResult<T>`. Callers can safely compose it into
 //!   larger blocks.
 //! - Do not mix locks and transactions. Your code will easily deadlock or slow
 //!   unpredictably.
-//! - Do not use inner mutability to change the content of a `TVar`.
 //!
 //! ## Speed
 //!
 //! Generally keep your atomic blocks as small as possible, because the more time
 //! you spend, the more likely it is to collide with other threads. Every used
-//! `TVar` increases the chance of collisions. Therefore you should keep the amount
-//! of accessed variables as low as needed.
+//! transactional variable increases the chance of collisions. Therefore you should
+//! keep the amount of accessed variables as low as needed.
 //!
 //! ## Profiling
 //!
@@ -132,7 +146,7 @@
 //!
 //! </div>
 
-// Some note on how the content of the paper is implemented in practice.
+// Some notes on how the content of the paper is implemented in practice.
 //
 // This crate implements the routines described in Algorithm 1 from
 // _Boosting Transactional Memory with Stricter Serializability_, Sutra et al., 2018,
@@ -144,24 +158,27 @@
 // Section 3.5. Process clocks are not read or advanced; transaction-local clocks are still
 // used to avoid validating the snapshot on every read.
 //
-// ## Pseudocode Mapping
+// ## Lockless Pseudocode Mapping
 //
-// - `loc(x)` maps to `VarControlBlock::state`, a `parking_lot::RwLock<Version>`
-//   protecting the current type-erased `(value, timestamp)`.
-//   This adapts the paper's atomic location to Rust ownership because values are
-//   stored as type-erased `Arc` payloads.
-// - `lock(x)`, `isLocked(x)`, and `unlock(x)` map to `VarControlBlock::owner`, an atomic
-//   transaction id.
-// - `clock(T)` maps to `Transaction::clock`.
-// - `rs(T)` maps to `Transaction::reads`, keyed by `TVar` identity and storing observed
+// - `loc(x)` and `lock(x)` / `isLocked(x)` / `unlock(x)` map to a lockless two-word
+//   `VarControlBlock`:
+//     - `meta: AtomicU64` packs either an unlocked 63-bit timestamp (`ts << 1`) or an
+//       active write lock (`(tx_id << 1) | 1`).
+//     - `value: AtomicU64` stores the raw 64-bit primitive representation.
+//   Readers perform wait-free invisible seqlock loads (`meta(Acquire)` -> `value(Relaxed)` ->
+//   `fence(Acquire)` -> `meta(Relaxed)`), matching SSER+'s invisible read guarantee without
+//   requiring 128-bit CAS instructions or any OS/spin locks.
+// - `clock(T)` maps to `Transaction::clock` (reset to `0` on abort/retry).
+// - `rs(T)` maps to `Transaction::reads`, keyed by variable identity and storing observed
 //   timestamps.
-// - `ws(T)` maps to `Transaction::writes`, keyed by `TVar` identity and storing deferred
-//   type-erased values.
+// - `ws(T)` maps to `Transaction::writes`, keyed by variable identity and storing unboxed
+//   raw `u64` values alongside the `prev_timestamp` observed when acquiring the lock.
 // - `extend(T, t)` maps to `Transaction::extend`, which validates non-obsolete reads and
 //   advances the transaction clock.
 // - `commit(T)` maps to `Transaction::commit`, which validates, advances the transaction
-//   clock for write transactions, publishes all deferred writes with one timestamp, wakes
-//   retry waiters, and unlocks written variables.
+//   clock for write transactions, issues a `Release` fence, stores all deferred writes with
+//   one timestamp (atomically unlocking `meta`), and wakes retry waiters via a lock-free
+//   Treiber waiter stack (`AtomicPtr`).
 //
 // `Transaction::or` marks reads from a retried first branch as obsolete. They are retained
 // for `wait-on-retry` wakeups but skipped by snapshot validation, matching the existing
@@ -187,7 +204,10 @@ mod test;
 pub use result::*;
 pub use transaction::Transaction;
 pub use transaction::TransactionControl;
-pub use tvar::TVar;
+pub use tvar::{
+    TBool, TChar, TIsize, TPtr, TUsize, TransactionalVar, TF32, TF64, TI16, TI32, TI64, TI8, TU16,
+    TU32, TU64, TU8,
+};
 
 #[cfg(feature = "profiling")]
 pub use transaction::TransactionTallies;
@@ -301,7 +321,7 @@ mod test_lib {
 
     #[test]
     fn stm_nested() {
-        let var = TVar::new(0);
+        let var = TI32::new(0);
 
         let x = atomically(|tx| {
             var.write(tx, 42)?;
@@ -313,7 +333,7 @@ mod test_lib {
 
     #[test]
     fn threaded() {
-        let var = TVar::new(0);
+        let var = TI32::new(0);
         let varc = var.clone();
 
         let x = test::async_test(
@@ -340,7 +360,7 @@ mod test_lib {
 
     #[test]
     fn read_write_interfere() {
-        let var = TVar::new(0);
+        let var = TI32::new(0);
         let varc = var.clone();
 
         let t = thread::spawn(move || {
@@ -360,7 +380,7 @@ mod test_lib {
 
     #[test]
     fn or_simple() {
-        let var = TVar::new(42);
+        let var = TI32::new(42);
 
         let x = atomically(|tx| tx.or(|_| retry(), |tx| var.read(tx)));
 
@@ -369,7 +389,7 @@ mod test_lib {
 
     #[test]
     fn or_nocommit() {
-        let var = TVar::new(42);
+        let var = TI32::new(42);
 
         let x = atomically(|tx| {
             tx.or(
@@ -387,7 +407,7 @@ mod test_lib {
 
     #[test]
     fn or_nested_first() {
-        let var = TVar::new(42);
+        let var = TI32::new(42);
 
         let x = atomically(|tx| tx.or(|tx| tx.or(|_| retry(), |_| retry()), |tx| var.read(tx)));
 
@@ -396,7 +416,7 @@ mod test_lib {
 
     #[test]
     fn or_nested_second() {
-        let var = TVar::new(42);
+        let var = TI32::new(42);
 
         let x = atomically(|tx| tx.or(|_| retry(), |t| t.or(|t2| var.read(t2), |_| retry())));
 
@@ -469,7 +489,7 @@ mod test_lib {
 
     #[test]
     fn transaction_read() {
-        let read = TVar::new(42);
+        let read = TI32::new(42);
 
         let x = Transaction::with(|trans| read.read(trans));
 
@@ -478,7 +498,7 @@ mod test_lib {
 
     #[test]
     fn transaction_with_control_abort_on_single_run() {
-        let read = TVar::new(42);
+        let read = TI32::new(42);
 
         let x = Transaction::with_control(|_| TransactionControl::Abort, |tx| read.read(tx));
 
@@ -495,7 +515,7 @@ mod test_lib {
 
     #[test]
     fn transaction_write() {
-        let write = TVar::new(42);
+        let write = TI32::new(42);
 
         Transaction::with(|trans| write.write(trans, 0));
 
@@ -504,8 +524,8 @@ mod test_lib {
 
     #[test]
     fn transaction_copy() {
-        let read = TVar::new(42);
-        let write = TVar::new(0);
+        let read = TI32::new(42);
+        let write = TI32::new(0);
 
         Transaction::with(|trans| {
             let r = read.read(trans)?;
@@ -517,8 +537,8 @@ mod test_lib {
 
     #[test]
     fn transaction_control_stuff() {
-        let read = TVar::new(42);
-        let write = TVar::new(0);
+        let read = TI32::new(42);
+        let write = TI32::new(0);
 
         Transaction::with(|trans| {
             let r = read.read(trans)?;
@@ -530,7 +550,7 @@ mod test_lib {
 
     #[test]
     fn stale_redundant_read_fails() {
-        let var = TVar::new(0);
+        let var = TI32::new(0);
         let mut tx = Transaction::default();
 
         assert_eq!(tx.read(&var), Ok(0));
@@ -541,7 +561,7 @@ mod test_lib {
 
     #[test]
     fn locked_read_fails() {
-        let var = TVar::new(0);
+        let var = TI32::new(0);
         let mut writer = Transaction::default();
         let mut reader = Transaction::default();
 
@@ -552,7 +572,7 @@ mod test_lib {
 
     #[test]
     fn write_write_conflict_fails() {
-        let var = TVar::new(0);
+        let var = TI32::new(0);
         let mut tx1 = Transaction::default();
         let mut tx2 = Transaction::default();
 
@@ -563,7 +583,7 @@ mod test_lib {
 
     #[test]
     fn commit_validates_read_set() {
-        let var = TVar::new(0);
+        let var = TI32::new(0);
         let mut tx = Transaction::default();
 
         assert_eq!(tx.read(&var), Ok(0));
@@ -575,7 +595,7 @@ mod test_lib {
 
     #[test]
     fn modify_and_exchange_work() {
-        let var = TVar::new(21);
+        let var = TI32::new(21);
 
         atomically(|tx| var.modify(tx, |x| x * 2));
         let old = atomically(|tx| var.exchange(tx, 7));
@@ -586,7 +606,7 @@ mod test_lib {
 
     #[test]
     fn panic_rolls_back_writes() {
-        let var = TVar::new(0);
+        let var = TI32::new(0);
 
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             atomically(|tx| -> StmClosureResult<()> {
@@ -601,7 +621,7 @@ mod test_lib {
 
     #[test]
     fn test_read_atomic() {
-        let var = TVar::new(42);
+        let var = TI32::new(42);
 
         assert_eq!(42, var.read_atomic());
     }
